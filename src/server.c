@@ -164,8 +164,11 @@ int main(int argc, char **argv) {
         int c = accept(s, (struct sockaddr *)&client, &client_socklen);
 
         if (c < 0) {
-            if (errno == EINTR)
+            if (errno == EINTR) {
+                if (received_signal != 0)
+                    break;
                 continue;
+            }
             perror("accept");
             continue;
         }
@@ -194,8 +197,11 @@ int main(int argc, char **argv) {
                 fprintf(stderr, "Peer closed its sending direction\n");
                 break;
             } else if (bytes_read < 0) {
-                if (errno == EINTR)
+                if (errno == EINTR) {
+                    if (received_signal != 0)
+                        break;
                     continue;
+                }
                 perror("recv");
                 break;
             }
@@ -241,8 +247,11 @@ int main(int argc, char **argv) {
                                       response_len - total_sent, MSG_NOSIGNAL);
 
             if (bytes_sent < 0) {
-                if (errno == EINTR)
+                if (errno == EINTR) {
+                    if (received_signal != 0)
+                        break;
                     continue;
+                }
                 perror("send");
                 break;
             } else if (bytes_sent == 0) {
