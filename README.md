@@ -18,6 +18,29 @@ Linux syscalls directly instead of high level wrappers like fprintf() unless abs
 
 ---
 
+## Setup
+
+```sh
+if make release; then
+    ./build/release/server 8080 127.0.0.1 &
+    server_pid=$!
+
+    trap 'kill "$server_pid" 2>/dev/null; wait "$server_pid" 2>/dev/null' EXIT
+    trap 'exit 130' INT
+
+    sleep 1
+    curl -fsS http://127.0.0.1:8080/
+fi
+```
+
+---
+
+## Testing
+
+```sh
+echo "Testing..."
+```
+
 ## ACK
 
 Special Thanks to, [Brian "Beej" Hall](https://beej.us)
