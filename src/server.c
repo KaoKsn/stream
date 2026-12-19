@@ -20,10 +20,9 @@
 
 #include <arpa/inet.h>
 #include <errno.h>
-#include <fcntl.h>
 #include <inttypes.h>
-#include <limits.h>
 #include <netinet/in.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -34,12 +33,20 @@
 #include "../include/helper.h"
 #include "../include/metadata.h"
 
-void print_usage(char *name) {
-    printf("Usage: %s port hostname\n", name);
+static volatile sig_atomic_t received_signal = 0;
+
+// Minimal signal handler.
+static void signal_handler(int signo) {
+    received_signal = signo;
     return;
 }
 
-int parse_port(char *str, uint16_t *port) {
+void print_usage(const char *name) {
+    printf("Usage: %s port bind-address\n", name);
+    return;
+}
+
+int parse_port(const char *str, uint16_t *port) {
     /*
      Use the helper function to parse the user input to an unsigned long. If
      successful, validate and assign the value.
@@ -58,9 +65,28 @@ int parse_port(char *str, uint16_t *port) {
 }
 
 int main(int argc, char **argv) {
+    sigset_t cleanup_set, old_set;
+    int exit_status = EXIT_FAILURE;
+    int s = -1;
+    char *buf = NULL;
+
+    struct sigaction sa = {0};
+    sa.sa_handler = signal_handler; // Set handler.
+    sa.sa_flags = 0;
+    sigemptyset(&sa.sa_mask);
+
+    // Register handlers.
+    if (sigaction(SIGINT, &sa, NULL) == -1 ||
+        sigaction(SIGTERM, &sa, NULL) == -1) {
+        perror("sigaction");
+        goto cleanup;
+    }
+
+    printf("`%s` Copyright (C) %d  `%s`\n", PROGRAM_NAME, YEAR, AUTHOR);
+
     if (argc < 2 || argc > 3) {
         print_usage(argv[0]);
-        return 1;
+        goto cleanup;
     }
 
     char *bind_addr = "127.0.0.1";
@@ -70,7 +96,7 @@ int main(int argc, char **argv) {
     uint16_t port;
     if (parse_port(argv[1], &port)) {
         fprintf(stderr, "Invalid Port Number\n");
-        return EXIT_FAILURE;
+        goto cleanup;
     }
 
     struct sockaddr_in server;
@@ -85,43 +111,53 @@ int main(int argc, char **argv) {
 
     if (result == 0) {
         fprintf(stderr, "Invalid IPv4 Address: %s\n", bind_addr);
-        return EXIT_FAILURE;
+        goto cleanup;
     } else if (result == -1) {
         perror("inet_pton");
-        return 2;
+        exit_status = 2;
+        goto cleanup;
     }
 
-    printf("`%s` Copyright (C) %d  `%s`\n", PROGRAM_NAME, YEAR, AUTHOR);
+    size_t buf_size = 2048;
+    buf = calloc(buf_size, sizeof(char));
 
-    int s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (buf == NULL) {
+        perror("calloc");
+        goto cleanup;
+    }
+
+    s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
 
     if (s < 0) {
         perror("socket");
-        return 2;
+        exit_status = 2;
+        goto cleanup;
     }
 
     int reuse = 1;
     if (setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof reuse) < 0) {
         perror("setsockopt");
-        close(s);
-        return 3;
+        exit_status = 3;
+        goto cleanup;
     }
 
     if (bind(s, (struct sockaddr *)&server, server_socklen) < 0) {
         perror("bind");
-        close(s);
-        return 4;
+        exit_status = 4;
+        goto cleanup;
     }
 
     int backlog = 10;
     if (listen(s, backlog) == -1) {
         perror("listen");
-        close(s);
-        return 5;
+        exit_status = 5;
+        goto cleanup;
     }
 
     printf("Accepting connections at %s:%" PRIu16 "..\n", bind_addr, port);
-    while (1) {
+    while (received_signal == 0) {
+        // NOTE: check-to-syscall race.
+        memset(buf, 0x0, buf_size);
         struct sockaddr_in client;
         socklen_t client_socklen = sizeof(client);
 
@@ -144,21 +180,12 @@ int main(int argc, char **argv) {
 
         printf("%s:%" PRIu16 "\n", ip, ntohs(client.sin_port));
 
-        size_t buf_size = 2048;
-        char *buf = calloc(buf_size, sizeof(char));
-
-        if (buf == NULL) {
-            perror("calloc");
-            close(c);
-            continue;
-        }
-
         // Process the request.
         // Currently the we will read only until we encounter a newline char.
         char request[2048] = {0};
         size_t request_len = 0;
         int request_complete = 0;
-        while (request_len < sizeof(request) - 1) {
+        while (request_len < sizeof(request) - 1 && received_signal == 0) {
             size_t available = sizeof(request) - request_len - 1;
 
             ssize_t bytes_read = recv(c, request + request_len, available, 0);
@@ -181,14 +208,19 @@ int main(int argc, char **argv) {
             }
         }
         if (request_complete == 0) {
-            fprintf(stderr, "Incomplete or oversized request headers\n");
             close(c);
-            free(buf);
+
+            // Report error only if this wasn't due to signal interrupting the
+            // syscall.
+            if (received_signal != 0)
+                break;
+
+            fprintf(stderr, "Incomplete or oversized request headers\n");
             continue;
         }
 
         // Construct the response.
-        char *response_message = "Hello, nothing's better than 127.0.0.1";
+        const char *response_message = "Hello, nothing's better than 127.0.0.1";
 
         int len = snprintf(buf, buf_size,
                            "HTTP/1.1 200 OK\r\nContent-Length: "
@@ -197,7 +229,6 @@ int main(int argc, char **argv) {
 
         if (len < 0 || (size_t)len >= buf_size) {
             fprintf(stderr, "Response construction failed\n");
-            free(buf);
             close(c);
             continue;
         }
@@ -205,7 +236,7 @@ int main(int argc, char **argv) {
         // TCP isn't obliged to sent all the bytes at once, data can be
         // segmented as it likes.
         size_t total_sent = 0, response_len = (size_t)len;
-        while (total_sent < response_len) {
+        while (total_sent < response_len && received_signal == 0) {
             ssize_t bytes_sent = send(c, buf + total_sent,
                                       response_len - total_sent, MSG_NOSIGNAL);
 
@@ -220,11 +251,42 @@ int main(int argc, char **argv) {
             }
             total_sent += (size_t)bytes_sent;
         }
-        free(buf);
         close(c);
     }
 
-    close(s);
-    printf("Bye\n");
-    return 0;
+    if (received_signal == SIGINT) {
+        fprintf(stderr, "[SIGNAL] Interrupted\n");
+        exit_status = 128 + SIGINT;
+    } else if (received_signal == SIGTERM) {
+        fprintf(stderr, "[SIGNAL] Termination Signal Caught. Initializing a "
+                        "Graceful shutdown.\n");
+        exit_status = 128 + SIGTERM;
+    } else {
+        printf("Good Bye..\n");
+        exit_status = EXIT_SUCCESS;
+    }
+
+cleanup:
+    // cleanup_set = {SIGINT, SIGTERM}
+    sigemptyset(&cleanup_set);
+    sigaddset(&cleanup_set, SIGINT);
+    sigaddset(&cleanup_set, SIGTERM);
+
+    if (sigprocmask(SIG_BLOCK, &cleanup_set, &old_set) == -1) {
+        perror("sigprocmask");
+        fprintf(stderr, "[WARN] Termination and interrupt signals maybe "
+                        "executed when shutdown happens\n");
+    }
+
+    // Graceful server shutdown.
+    printf("Shutting down the server..\n");
+    if (buf) {
+        free(buf);
+        buf = NULL;
+    }
+    if (s != -1) {
+        close(s);
+        s = -1;
+    }
+    return exit_status;
 }
